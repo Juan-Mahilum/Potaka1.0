@@ -1,8 +1,12 @@
 import json
 import math
 import os
+import tempfile
+import time
+import wave
 import random
 import tkinter as tk
+from types import SimpleNamespace
 
 CELL = 40
 COLS, ROWS = 20, 12
@@ -40,17 +44,18 @@ def random_path(gap):
         points.append((col, row))
 
 
-START = {"Easy": (250, 25), "Normal": (200, 20), "Hard": (180, 10)}  # pera, buhay
+BASE_HP = 1000
+START = {"Easy": (300, BASE_HP), "Normal": (260, BASE_HP), "Hard": (240, BASE_HP)}  # pera, buhay
 
 # cooldown at slow = bilang ng frames
 TOWERS = {
-    "1": dict(name="Archer", cost=50, range=105, damage=12, cooldown=16, color="#f59e0b"),
-    "2": dict(name="Sniper", cost=120, range=230, damage=70, cooldown=55, color="#a855f7"),
+    "1": dict(name="Archer", cost=50, range=105, damage=14, cooldown=16, color="#f59e0b"),
+    "2": dict(name="Sniper", cost=120, range=230, damage=95, cooldown=55, color="#a855f7"),
     "3": dict(name="Ice", cost=80, range=95, damage=5, cooldown=24, color="#22d3ee", slow=70),
-    "4": dict(name="Cannon", cost=140, range=110, damage=35, cooldown=45, color="#ef4444", splash=60),
+    "4": dict(name="Cannon", cost=140, range=110, damage=45, cooldown=45, color="#ef4444", splash=60),
     "5": dict(name="Poison", cost=100, range=100, damage=4, cooldown=30, color="#84cc16", poison=90),
     "6": dict(name="Knight", cost=200, range=80, damage=45, cooldown=20, color="#60a5fa", splash=40),
-    "7": dict(name="Wizard", cost=300, range=150, damage=50, cooldown=30, color="#67e8f9"),
+    "7": dict(name="Wizard", cost=300, range=150, damage=90, cooldown=30, color="#67e8f9"),
 }
 
 ENEMIES = {
@@ -59,10 +64,11 @@ ENEMIES = {
     "fast": dict(hp=0.6, speed=1.8, reward=9, size=9, color="#facc15", armor=0, damage=1),
     "tank": dict(hp=2.8, speed=0.6, reward=18, size=15, color="#7c2d12", armor=0, damage=2),
     "armored": dict(hp=1.5, speed=0.8, reward=15, size=13, color="#64748b", armor=5, damage=2),
-    "boss": dict(hp=14, speed=0.5, reward=120, size=19, color="#581c87", armor=4, damage=10),
+    "boss": dict(hp=8, speed=0.5, reward=120, size=19, color="#581c87", armor=4, damage=10),
 }
 
 
+LIMITS = {"Archer": 5, "Sniper": 3, "Ice": 3, "Cannon": 3, "Poison": 3, "Knight": 1, "Wizard": 1}
 ABILITIES = {"Archer": "Arrow Rain", "Sniper": "Headshot", "Ice": "Freeze",
              "Cannon": "Mega Bomb", "Poison": "Toxic Cloud",
              "Knight": "Earth Slam", "Wizard": "Lightning"}
@@ -80,8 +86,8 @@ class Enemy:
         self.kind, self.path = kind, path
         self.stats = ENEMIES[kind]
         self.x, self.y = center(*path[0])
-        self.max_hp = self.hp = (40 + wave * 16 + wave ** 2 * 3) * self.stats["hp"]
-        self.speed = min(1.4 + wave * 0.05, 2.4) * self.stats["speed"]
+        self.max_hp = self.hp = (32 + wave * 11 + wave ** 2 * 1.8) * self.stats["hp"]
+        self.speed = min(1.25 + wave * 0.04, 2.0) * self.stats["speed"]
         self.target = 1
         self.travelled = 0
         self.slow = self.poison = self.poison_damage = 0
@@ -136,10 +142,13 @@ class Tower:
     def upgrade_cost(self):
         return int(self.stats["cost"] * 0.8 * self.level)
 
+    def next_damage(self):
+        return int(self.stats["damage"] * 1.5) + 1
+
     def upgrade(self):
         self.spent += self.upgrade_cost()
         self.level += 1
-        self.stats["damage"] = int(self.stats["damage"] * 1.5) + 1
+        self.stats["damage"] = self.next_damage()
         self.stats["range"] += 12
         self.stats["cooldown"] = int(self.stats["cooldown"] * 0.9)
 
@@ -149,12 +158,16 @@ class Game:
         self.root = root
         root.title("Tower Defense: Depensa ng Kaharian")
         root.resizable(False, False)
-        self.canvas = tk.Canvas(root, width=W, height=H + BAR, bg="#1c1410", highlightthickness=0)
+        self.k = max(1.0, min((root.winfo_screenwidth() - 20) / W,
+                              (root.winfo_screenheight() - 110) / (H + BAR)))
+        self.canvas = tk.Canvas(root, width=int(W * self.k), height=int((H + BAR) * self.k), bg="#1c1410", highlightthickness=0)
         self.canvas.pack()
-        self.canvas.bind("<Button-1>", self.left_click)
-        self.canvas.bind("<Button-2>", self.right_click)
-        self.canvas.bind("<Button-3>", self.right_click)
-        self.canvas.bind("<Motion>", lambda e: setattr(self, "mouse", (e.x, e.y)))
+        def scaled(handler):
+            return lambda e: handler(SimpleNamespace(x=int(e.x / self.k), y=int(e.y / self.k)))
+        self.canvas.bind("<Button-1>", scaled(self.left_click))
+        self.canvas.bind("<Button-2>", scaled(self.right_click))
+        self.canvas.bind("<Button-3>", scaled(self.right_click))
+        self.canvas.bind("<Motion>", scaled(lambda e: setattr(self, "mouse", (e.x, e.y))))
         root.bind("<Key>", self.key_press)
         self.profile = dict(name="Bayani", gems=0, games=0, kills=0, bosses=0, best=0,
                             chapter=0, owned=[], done=[])
@@ -218,24 +231,51 @@ class Game:
         self.profile["name"] = self.profile["name"].strip()
         self.go("menu")
 
+    def toggle_menu(self):
+        self.menu_open = not self.menu_open
+
     def pick(self, key):
         if self.owns(TOWERS[key]["name"]):
-            self.selected, self.inspect, self.popup = key, None, None
+            self.selected = None if self.selected == key else key
+            self.inspect = self.popup = None
 
-    def open_list(self, mode):
-        self.popup, self.page = (None if self.popup == mode else mode), 0
+    def count(self, name):
+        return sum(t.stats["name"] == name for t in self.towers.values())
 
-    def choose(self, cell):
-        self.inspect = cell
-        if self.popup == "upgrade":
-            self.upgrade()
-        else:
-            self.ability()
+    def sell(self, cell):
+        tower = self.towers.pop(cell, None)
+        if tower:
+            refund = int(tower.spent * 0.6)
+            self.money += refund
+            self.texts.append([tower.x, tower.y, f"+${refund}", 25])
+            self.inspect = None
+
+    def draw_card(self):
+        t = self.towers.get(self.inspect)
+        if not t or self.state != "play":
+            return
+        x = t.x + 26 if t.x + 226 < W else t.x - 226
+        y = min(max(t.y - 80, 48), H - 170)
+        self.button(x, y, x + 200, y + 164, "", lambda: None, "#2b1d16")
+        self.text(x + 100, y + 16, f"{t.stats['name']}  Lv {t.level}", 12, "#fbbf24")
+        maxed = t.level >= 4
+        dmg = f"{t.stats['damage']}" if maxed else f"{t.stats['damage']} ➜ {t.next_damage()}"
+        self.text(x + 100, y + 40, f"Damage: {dmg}", 11, "#86efac")
+        cost = t.upgrade_cost()
+        self.button(x + 10, y + 56, x + 190, y + 88, "MAX LEVEL" if maxed else f"UPGRADE  ${cost}",
+                    self.upgrade, "#15803d" if not maxed and self.money >= cost else "#4b5563", 11)
+        wait = f" ({t.charge // 30 + 1}s)" if t.charge else ""
+        self.button(x + 10, y + 94, x + 190, y + 124, ABILITIES[t.stats["name"]] + wait, self.ability,
+                    "#4b5563" if t.charge or t.stun else "#b45309", 10)
+        cell = self.inspect
+        self.button(x + 10, y + 130, x + 190, y + 156, f"Ibenta  +${int(t.spent * 0.6)}",
+                    lambda: self.sell(cell), "#7f1d1d", 9)
 
     def start(self, chapter):
         self.chapter = chapter
         level, self.goal = CHAPTERS[chapter][1], CHAPTERS[chapter][2]
         self.popup, self.page, self.finished = None, 0, False
+        self.menu_open = False
         self.profile["games"] += 1
         self.waypoints = random_path(LEVELS[level])
         self.path = set()
@@ -250,7 +290,7 @@ class Game:
         self.wave = self.score = self.spawn_timer = 0
         self.towers, self.enemies, self.queue = {}, [], []
         self.shots, self.particles, self.texts = [], [], []
-        self.selected, self.inspect = "1", None
+        self.selected, self.inspect = None, None
         self.speed, self.auto, self.paused = 1, False, False
         self.state = "play"
 
@@ -262,7 +302,7 @@ class Game:
         for kind, first in (("fast", 3), ("tank", 4), ("armored", 6)):
             if self.wave >= first:
                 kinds.append(kind)
-        self.queue = [random.choice(kinds) for _ in range(6 + self.wave * 2)]
+        self.queue = [random.choice(kinds) for _ in range(5 + self.wave * 3 // 2)]
         if self.wave % 5 == 0:
             self.queue.append("boss")
 
@@ -278,7 +318,13 @@ class Game:
                 self.enter_name()
             return
         if key == "escape":
-            self.go("menu")
+            if self.state == "play":
+                self.toggle_menu()
+            else:
+                self.go("menu")
+            return
+        if self.state == "play" and self.menu_open:
+            return
         if self.state not in ("play", "over", "win"):
             return
         if key in TOWERS:
@@ -317,27 +363,23 @@ class Game:
             self.popup = None
             return
         cell = (x // CELL, y // CELL)
-        if cell in self.towers:
-            self.inspect = cell
-        elif cell not in self.path and cell not in self.trees:
+        if not self.selected:
+            self.inspect = cell if cell in self.towers and cell != self.inspect else None
+        elif cell not in self.towers and cell not in self.path and cell not in self.trees:
             stats = TOWERS[self.selected]
-            taken = self.selected in "67" and any(
-                t.stats["name"] == stats["name"] for t in self.towers.values())
+            taken = self.count(stats["name"]) >= LIMITS[stats["name"]]
             if self.money >= stats["cost"] and not taken:
                 self.money -= stats["cost"]
                 self.towers[cell] = Tower(*cell, self.selected)
-                self.inspect = None
+                self.selected = None  # tanggal na sa mouse
 
     def right_click(self, event):
-        if self.state != "play":
+        if self.state != "play" or self.menu_open:
             return
-        cell = (event.x // CELL, event.y // CELL)
-        tower = self.towers.pop(cell, None)
-        if tower:
-            refund = int(tower.spent * 0.6)
-            self.money += refund
-            self.texts.append([tower.x, tower.y, f"+${refund}", 25])
-            self.inspect = None
+        if self.selected:  # right click = kanselahin
+            self.selected = None
+            return
+        self.sell((event.x // CELL, event.y // CELL))
 
     def burst(self, x, y, color, count=10):
         for _ in range(count):
@@ -446,7 +488,8 @@ class Game:
                 self.burst(e.x, e.y, e.stats["color"])
                 self.texts.append([e.x, e.y, f"+${reward}", 25])
             elif e.escaped:
-                self.lives = max(0, self.lives - e.stats["damage"])
+                self.lives = max(0, self.lives - math.ceil(e.hp))
+                self.texts.append([e.x - 30, e.y - 30, f"-{math.ceil(e.hp)} HP sa base!", 40])
             else:
                 alive.append(e)
         self.enemies = alive
@@ -481,7 +524,7 @@ class Game:
 
     def text(self, x, y, message, size=11, color="white", **options):
         self.canvas.create_text(x, y, text=message, fill=color,
-                                font=("Arial", size, "bold"), **options)
+                                font=("Arial", int(size * self.k), "bold"), **options)
 
     def box(self, x1, y1, x2, y2, color, outline=""):
         self.canvas.create_rectangle(x1, y1, x2, y2, fill=color, outline=outline)
@@ -545,15 +588,15 @@ class Game:
         self.button(320, 515, 480, 555, "◀ Bumalik", self.enter_name)
 
     def draw_map(self):
-        self.box(0, 0, W, H, "#8a8f2e")
+        self.box(0, 0, W, H, self.theme[0])
         for i, (c, r) in enumerate(self.decor):
             x, y = center(c, r)
             if i % 3:
-                self.line(x - 6, y + 8, x - 3, y, x, y + 8, x + 4, y - 2, x + 7, y + 8, color="#5f6b1f")
+                self.line(x - 6, y + 8, x - 3, y, x, y + 8, x + 4, y - 2, x + 7, y + 8, color=self.theme[4])
             else:
                 self.oval(x, y + 6, 6, "#a8a29e", "#57534e")
         points = [v for point in self.waypoints for v in center(*point)]
-        for width, color in ((50, "#4a3310"), (44, "#c99a2e"), (32, "#8f6a1c")):
+        for width, color in zip((50, 44, 32), self.theme[1:4]):
             self.line(*points, color=color, width=width, joinstyle="round", capstyle="round")
         for c, r in self.trees:
             x, y = center(c, r)
@@ -569,63 +612,44 @@ class Game:
 
     def draw_panel(self):
         # itaas: buhay, pera, wave
-        for i, label in enumerate((f"❤ {self.lives}", f"💰 {self.money}", f"☠ {self.wave}/{self.goal}")):
+        for i, label in enumerate((f"🏰 {self.lives}", f"💰 {self.money}", f"☠ {self.wave}/{self.goal if self.goal < 999 else '∞'}")):
             self.box(8 + i * 100, 8, 100 + i * 100, 38, "#2b1d16", "#fcd34d")
             self.text(54 + i * 100, 23, label, 12)
         for i, (label, action) in enumerate((
                 ("▶" if self.paused else "⏸", lambda: setattr(self, "paused", not self.paused)),
-                ("☰", lambda: self.go("menu")))):
+                ("☰", self.toggle_menu))):
             self.button(710 + i * 45, 8, 748 + i * 45, 42, label, action)
         for v in (1, 2, 3):  # bilis ng laro
             x = 530 + (v - 1) * 57
             self.button(x, 8, x + 50, 42, f"{v}x", lambda v=v: setattr(self, "speed", v),
                         "#15803d" if self.speed == v else "#57423a")
-        # gilid: upgrade at ability
-        self.button(748, 180, 796, 228, "⬆\nUP", lambda: self.open_list("upgrade"), "#15803d", 10)
-        self.button(748, 240, 796, 288, "⚡\nSKILL", lambda: self.open_list("ability"), "#b45309", 9)
-        # ibaba: mga unit
+        self.button(316, 8, 436, 42, "NEXT WAVE", self.next_wave,
+                    "#4b5563" if self.queue or self.enemies else "#b91c1c", 10)
+        self.button(442, 8, 522, 42, f"Auto {'ON' if self.auto else 'OFF'}",
+                    lambda: setattr(self, "auto", not self.auto), size=9)
         self.box(0, H, W, H + BAR, "#3b2a1e", "#fcd34d")
-        for i, (key, t) in enumerate(TOWERS.items()):
-            x, owned = 6 + i * 92, self.owns(t["name"])
-            self.button(x, H + 6, x + 84, H + 88, "", lambda v=key: self.pick(v),
-                        "#a16207" if key == self.selected else "#57423a" if owned else "#374151")
+        usable = [k for k, t in TOWERS.items() if self.owns(t["name"])]
+        locked = [k for k in TOWERS if k not in usable]
+        self.text(8, H + 10, "MAGAGAMIT", 8, "#86efac", anchor="w")
+        if locked:
+            self.text(W - 8, H + 10, "LOCKED (bilhin sa Shop)", 8, "#fca5a5", anchor="e")
+        cards = [(k, 4 + i * 86) for i, k in enumerate(usable)]
+        cards += [(k, W - 86 * (len(locked) - i)) for i, k in enumerate(locked)]
+        for key, x in cards:
+            t, owned = TOWERS[key], key in usable
+            self.button(x, H + 19, x + 82, H + 94, "", lambda v=key: self.pick(v),
+                        "#a16207" if key == self.selected else "#57423a" if owned else "#27272a")
             icon = Tower(0, 0, key)
-            icon.x, icon.y, icon.level = x + 42, H + 36, 0
+            icon.x, icon.y, icon.level = x + 41, H + 44, 0
             self.draw_defender(icon)
-            price = f"${t['cost']}" if owned else "🔒 Shop"
-            self.text(x + 42, H + 76, f"{t['name']} {price}", 8,
-                      "white" if owned and self.money >= t["cost"] else "#9ca3af")
-        self.button(656, H + 8, 794, H + 46, "NEXT WAVE", self.next_wave,
-                    "#4b5563" if self.queue or self.enemies else "#b91c1c", 11)
-        self.button(656, H + 54, 794, H + 88, f"Auto: {'ON' if self.auto else 'OFF'}",
-                    lambda: setattr(self, "auto", not self.auto), size=10)
-        if self.popup:
-            self.draw_list()
-
-    def draw_list(self):
-        self.box(500, 50, 742, 470, "#2b1d16", "#fcd34d")
-        self.text(621, 68, "PUMILI NG I-UPGRADE" if self.popup == "upgrade" else "PUMILI NG SKILL", 10)
-        units = list(self.towers.items())
-        pages = max(1, (len(units) + 6) // 7)
-        self.page %= pages
-        for i, (cell, t) in enumerate(units[self.page * 7:self.page * 7 + 7]):
-            y = 85 + i * 47
-            if self.popup == "upgrade":
-                info = f"${t.upgrade_cost()}" if t.level < 4 else "MAX"
-                ready = t.level < 4 and self.money >= t.upgrade_cost()
-            else:
-                info = f"{t.charge // 30 + 1}s" if t.charge else ABILITIES[t.stats["name"]]
-                ready = not t.charge and not t.stun
-            self.button(510, y, 732, y + 39, f"{t.stats['name']} Lv{t.level}  |  {info}",
-                        lambda v=cell: self.choose(v), "#166534" if ready else "#4b5563", 9)
-        if not units:
-            self.text(621, 200, "Wala ka pang unit", 10)
-        if pages > 1:
-            self.button(560, 425, 682, 458, f"Next {self.page + 1}/{pages}",
-                        lambda: setattr(self, "page", self.page + 1), size=9)
+            name, used = t["name"], self.count(t["name"])
+            label = f"{name} ${t['cost']}\n{used}/{LIMITS[name]}" if owned else f"🔒 {name}\n💎 {SHOP[name]}"
+            ready = owned and self.money >= t["cost"] and used < LIMITS[name]
+            self.text(x + 41, H + 79, label, 8, "white" if ready else "#9ca3af", justify="center")
+        self.draw_card()
 
     def line(self, *points, color="black", width=2, **options):
-        self.canvas.create_line(*points, fill=color, width=width, **options)
+        self.canvas.create_line(*points, fill=color, width=width * self.k, **options)
 
     def poly(self, *points, color, outline="black"):
         self.canvas.create_polygon(*points, fill=color, outline=outline)
@@ -698,7 +722,7 @@ class Game:
             color = "#65a30d"
         step = math.sin(e.age * 0.4) * 3  # lakad / pakpak
         for side in (-1, 1):
-            if e.kind == "boss":  # pakpak
+            if e.kind == "bat" or (e.kind == "boss" and e.stats.get("wings")):
                 self.poly(x + side * 8, y - 4, x + side * 36, y - 22 + step * 3, x + side * 28, y - 2,
                           x + side * 34, y + 10, x + side * 10, y + 8, color="#7e22ce")
             self.oval(x + side * r * 0.5, y + r - 1 + side * step, r * 0.3, "#292524")  # paa
@@ -731,11 +755,12 @@ class Game:
             ring = "#67e8f9" if e.freeze or e.slow else "#a3e635"
             self.canvas.create_oval(x - r - 3, y - r - 3, x + r + 3, y + r + 3,
                                     outline=ring, width=4 if e.freeze else 2)
-        width = r + 4
-        self.box(x - width, y - r - 14, x + width, y - r - 9, "black")
-        self.box(x - width, y - r - 14, x - width + 2 * width * max(0, e.hp) / e.max_hp, y - r - 9, "#4ade80")
+        width = max(r + 4, 18)
+        self.box(x - width, y - r - 16, x + width, y - r - 6, "black")
+        self.box(x - width, y - r - 16, x - width + 2 * width * max(0, e.hp) / e.max_hp, y - r - 6, "#15803d")
+        self.text(x, y - r - 11, str(max(0, math.ceil(e.hp))), 7)
         if e.kind == "boss":
-            self.text(x, y - r - 23, MONSTERS[e.kind], 9, "#fca5a5")
+            self.text(x, y - r - 25, MONSTERS[e.kind], 9, "#fca5a5")
 
     def draw_shot(self, x1, y1, x2, y2, name, life):
         k = (7 - life) / 6
@@ -785,13 +810,31 @@ class Game:
         for x, y, message, _ in self.texts:
             self.text(x, y, message, 11, "#fde047")
         mx, my = self.mouse
-        cell = self.inspect or ((mx // CELL, my // CELL) if my < H else None)
+        hover = (mx // CELL, my // CELL) if my < H else None
+        cell = hover if self.selected else self.inspect
         if cell and cell not in self.path and cell not in self.trees:
             x, y = center(*cell)
             tower = self.towers.get(cell)
-            r = tower.stats["range"] if tower else TOWERS[self.selected]["range"]
-            self.canvas.create_oval(x - r, y - r, x + r, y + r, outline="white", dash=(4, 4))
+            if tower or self.selected:
+                r = tower.stats["range"] if tower else TOWERS[self.selected]["range"]
+                self.canvas.create_oval(x - r, y - r, x + r, y + r, outline="white", dash=(4, 4))
+            if self.selected and not tower:  # anino ng unit na ilalagay
+                ghost = Tower(*cell, self.selected)
+                ghost.level = 0
+                self.draw_defender(ghost)
+        bx, by = center(*self.waypoints[-1])
+        bx, by = bx - 45, by - 36
+        self.box(bx - 35, by - 7, bx + 35, by + 7, "#450a0a", "black")
+        self.box(bx - 35, by - 7, bx - 35 + 70 * self.lives / BASE_HP, by + 7, "#22c55e")
+        self.text(bx, by, f"{self.lives}/{BASE_HP}", 8)
         self.draw_panel()
+        if self.menu_open:
+            self.buttons = []
+            self.box(240, 130, 560, 370, "#2b1d16", "#fcd34d")
+            self.text(400, 170, "PAUSED", 24, "#fbbf24")
+            self.button(290, 215, 510, 265, "▶ Resume", self.toggle_menu, "#166534")
+            self.button(290, 290, 510, 340, "✖ Leave Game", lambda: self.go("menu"), "#7f1d1d")
+            return
         if self.state == "over":
             self.button(250, 190, 550, 280, f"GAME OVER sa wave {self.wave}\nClick para ulitin",
                         lambda: self.start(self.chapter), "#7f1d1d")
@@ -805,7 +848,7 @@ class Game:
             self.text(W / 2, 60, f"SPACE para sa wave {self.wave + 1}{warning}", 14)
 
     def loop(self):
-        if self.state in ("play", "over", "win") and not self.paused:
+        if self.state in ("play", "over", "win") and not self.paused and not self.menu_open:
             for _ in range(self.speed):
                 if self.state == "play":
                     self.update()
@@ -813,10 +856,436 @@ class Game:
             if self.state in ("over", "win") and not self.finished:
                 self.finish()
         self.draw()
+        self.canvas.scale("all", 0, 0, self.k, self.k)
         self.root.after(33, self.loop)
+
+
+# ===== Mga dagdag: tunog, stars, endless, preview, specialization, tutorial =====
+CHAPTERS.append(("Walang Hanggang Digmaan", "Normal", 9999, "Endless: gaano ka katagal tatagal?"))
+ENEMIES["bat"] = dict(hp=0.7, speed=1.3, reward=12, size=9, color="#475569", armor=0, damage=1)
+ENEMIES["healer"] = dict(hp=1.6, speed=0.8, reward=20, size=12, color="#db2777", armor=0, damage=1)
+MONSTERS.update(bat="Bat (lumilipad)", healer="Shaman (healer)")
+BOSSES = [("GOBLIN KING", "#4d7c0f", 2, False), ("TITAN GOLEM", "#57534e", 9, False),
+          ("DRAGON BOSS", "#581c87", 4, True)]
+# pangalan: dalawang pagpipilian (label, multiplier o dagdag)
+SPECS = {
+    "Archer": (("Rapid", dict(cooldown=0.55)), ("Fire", dict(poison=90, color="#f97316"))),
+    "Sniper": (("Deadeye", dict(damage=1.8)), ("Hawk", dict(cooldown=0.65))),
+    "Ice": (("Blizzard", dict(range=1.4)), ("Glacier", dict(damage=4))),
+    "Cannon": (("Nuke", dict(splash=1.6)), ("Gatling", dict(cooldown=0.55))),
+    "Poison": (("Plague", dict(damage=2)), ("Mist", dict(range=1.4))),
+    "Knight": (("Paladin", dict(damage=1.7)), ("Berserker", dict(cooldown=0.55))),
+    "Wizard": (("Archmage", dict(damage=1.7)), ("Stormlord", dict(cooldown=0.6))),
+}
+TIPS = ["1/3  Pumili ng unit sa ibaba, tapos click sa damo para ilagay.",
+        "2/3  Click sa unit para i-upgrade, gamitin ang skill, o ibenta.",
+        "3/3  Pindutin ang NEXT WAVE. Protektahan ang kastilyo!"]
+
+
+class Sound:
+    """pygame: effects + music. Kung wala, winsound (Windows) para sa effects."""
+    NOTES = dict(Archer=[900], Sniper=[200], Ice=[1500], Cannon=[90], Poison=[400], Knight=[300],
+                 Wizard=[1200, 700], upgrade=[520, 660, 880], boss=[110, 90, 70],
+                 win=[523, 659, 784, 1046], over=[300, 220, 150],
+                 music=[220, 0, 262, 0, 330, 0, 262, 0, 196, 0, 247, 0, 294, 0, 247, 0])
+
+    def __init__(self):
+        self.on, self.last, self.files, self.mixer, self.win = True, {}, {}, None, None
+        self.sfx, self.music, self.volume = True, True, 1.0
+        try:
+            import pygame
+            pygame.mixer.init()
+            self.mixer = pygame.mixer
+        except Exception:  # walang pygame o walang audio device
+            try:
+                import winsound
+                self.win = winsound
+            except ImportError:
+                return
+        folder = tempfile.mkdtemp()
+        for name, notes in self.NOTES.items():
+            length = 0.25 if name == "music" else 0.08
+            volume = 2500 if name == "music" else 5000
+            data = bytearray()
+            for f in notes:
+                n = int(22050 * length)
+                for i in range(n):
+                    v = int(volume * (1 - i / n) * math.sin(2 * math.pi * f * i / 22050))
+                    data += v.to_bytes(2, "little", signed=True)
+            self.files[name] = os.path.join(folder, name + ".wav")
+            with wave.open(self.files[name], "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(22050)
+                out.writeframes(bytes(data))
+        if self.mixer:
+            self.mixer.music.load(self.files["music"])
+            self.mixer.music.play(-1)
+
+    def play(self, name):
+        if not self.on or not self.sfx or name not in self.files or time.time() - self.last.get(name, 0) < 0.15:
+            return
+        self.last[name] = time.time()
+        if self.mixer:
+            clip = self.mixer.Sound(self.files[name])
+            clip.set_volume(self.volume)
+            clip.play()
+        else:
+            self.win.PlaySound(self.files[name], self.win.SND_FILENAME | self.win.SND_ASYNC)
+
+    def toggle(self):
+        self.on = not self.on
+        if self.mixer:
+            self.refresh()
+
+    def refresh(self):
+        if self.mixer:
+            self.mixer.music.set_volume(self.volume)
+            (self.mixer.music.unpause if self.on and self.music else self.mixer.music.pause)()
+
+
+class FullGame(Game):
+    def __init__(self, root):
+        self.sound, self.tut = Sound(), None
+        super().__init__(root)
+
+    def start(self, chapter):
+        super().start(chapter)
+        name, color, armor, wings = BOSSES[min(chapter, 2)]
+        ENEMIES["boss"].update(color=color, armor=armor, wings=wings)
+        MONSTERS["boss"] = name
+        self.upcoming = self.plan(1)
+        self.tut = None if self.profile.get("tutorial") else 0
+        self.paused = self.tut is not None
+
+    def plan(self, number):
+        kinds = ["normal"] + [k for k, first in (("fast", 3), ("bat", 4), ("tank", 5),
+                              ("armored", 6), ("healer", 7)) if number >= first]
+        queue = [random.choice(kinds) for _ in range(5 + number * 3 // 2)]
+        return queue + ["boss"] if number % 5 == 0 else queue
+
+    def next_wave(self):
+        if self.queue or self.enemies or self.state != "play":
+            return
+        self.wave += 1
+        self.queue, self.upcoming = self.upcoming, self.plan(self.wave + 1)
+        if "boss" in self.queue:
+            self.sound.play("boss")
+
+    def update(self):
+        super().update()
+        for h in self.enemies:
+            if h.kind == "healer" and h.age % 60 == 59 and not h.freeze:
+                for e in self.enemies:
+                    if e is not h and math.hypot(e.x - h.x, e.y - h.y) < 80:
+                        e.hp = min(e.max_hp, e.hp + e.max_hp * 0.06)
+                self.burst(h.x, h.y, "#f9a8d4", 8)
+
+    def fire(self, tower):
+        everyone, shots = self.enemies, len(self.shots)
+        if tower.stats["name"] in ("Cannon", "Knight"):  # hindi abot ang lumilipad
+            self.enemies = [e for e in everyone if e.kind != "bat"]
+        super().fire(tower)
+        self.enemies = everyone
+        if len(self.shots) > shots:
+            self.sound.play(tower.stats["name"])
+
+    def upgrade(self):
+        t = self.towers.get(self.inspect)
+        level = t.level if t else 0
+        super().upgrade()
+        if t and t.level > level:
+            self.sound.play("upgrade")
+
+    def specialize(self, tower, label, changes):
+        cost = tower.stats["cost"] * 2
+        if self.money < cost:
+            return
+        self.money -= cost
+        tower.spent += cost
+        tower.spec = label
+        for key, value in changes.items():
+            if key in ("color", "poison"):
+                tower.stats[key] = value
+            else:
+                tower.stats[key] = int(tower.stats[key] * value)
+        self.burst(tower.x, tower.y, "#fde047", 30)
+        self.sound.play("upgrade")
+
+    def draw_card(self):
+        super().draw_card()
+        t = self.towers.get(self.inspect)
+        if not t or self.state != "play" or t.level < 4:
+            return
+        x = t.x + 26 if t.x + 226 < W else t.x - 226
+        y = min(max(t.y - 80, 48), H - 170)
+        if hasattr(t, "spec"):
+            self.text(x + 100, y + 72, f"★ {t.spec} {t.stats['name']} ★", 11, "#fde047")
+            return
+        for i, (label, changes) in enumerate(SPECS[t.stats["name"]]):
+            self.button(x + 6 + i * 96, y + 56, x + 98 + i * 96, y + 88,
+                        f"{label}\n${t.stats['cost'] * 2}",
+                        lambda a=label, b=changes: self.specialize(t, a, b),
+                        "#6d28d9" if self.money >= t.stats["cost"] * 2 else "#4b5563", 8)
+
+    def finish(self):
+        if self.state == "win":
+            stars = 3 if self.lives >= 800 else 2 if self.lives >= 400 else 1
+            saved = self.profile.setdefault("stars", {})
+            saved[str(self.chapter)] = max(stars, saved.get(str(self.chapter), 0))
+        if self.chapter == 3:
+            self.profile["endless"] = max(self.wave, self.profile.get("endless", 0))
+        self.sound.play(self.state)
+        super().finish()
+
+    def go(self, state):
+        if self.state == "play" and self.chapter == 3:
+            self.profile["endless"] = max(self.wave, self.profile.get("endless", 0))
+        super().go(state)
+
+    def key_press(self, event):
+        if event.keysym.lower() == "m" and self.state not in ("name", "profile"):
+            self.sound.toggle()
+        elif self.tut is None or self.state != "play":
+            super().key_press(event)
+
+    def end_tutorial(self):
+        self.tut, self.paused = None, False
+        self.profile["tutorial"] = True
+        self.save()
+
+    def next_tip(self):
+        self.tut += 1
+        if self.tut >= len(TIPS):
+            self.end_tutorial()
+
+    def draw_menu(self):
+        super().draw_menu()
+        if self.state != "story":
+            return
+        self.button(140, 430, 660, 498, f"Chapter ∞: {CHAPTERS[3][0]}\n{CHAPTERS[3][3]}  "
+                    f"(Best: wave {self.profile.get('endless', 0)})", lambda: self.start(3), "#581c87", 12)
+        for i in range(3):
+            n = self.profile.get("stars", {}).get(str(i), 0)
+            self.text(625, 175 + i * 90, "★" * n + "☆" * (3 - n), 14, "#fde047")
+
+    def draw(self):
+        super().draw()
+        if self.state != "play" or self.menu_open:
+            return
+        if self.tut is not None:
+            self.buttons = []
+            self.box(120, 190, 680, 330, "#2b1d16", "#fcd34d")
+            self.text(400, 230, TIPS[self.tut], 12)
+            self.button(250, 270, 390, 310, "Sunod ▶", self.next_tip, "#166534")
+            self.button(410, 270, 550, 310, "Skip", self.end_tutorial)
+        elif not self.queue and not self.enemies and not self.inspect:
+            kinds = [k for k in ENEMIES if k in self.upcoming]
+            left = 400 - len(kinds) * 40
+            self.box(left - 10, 78, 410 + len(kinds) * 40, 162, "#2b1d16", "#fcd34d")
+            self.text(400, 90, "SUSUNOD NA KALABAN (M = tunog)", 8)
+            for i, kind in enumerate(kinds):
+                e = Enemy(kind, 1, self.waypoints)
+                e.x, e.y = left + 40 + i * 80, 128
+                self.draw_monster(e)
+                self.box(e.x - 30, 102, e.x + 30, 116, "#2b1d16")  # takpan ang HP bar
+                self.text(e.x, 152, f"{MONSTERS[kind].split()[0]} x{self.upcoming.count(kind)}", 8)
+
+
+# ===== Deluxe: settings, damage numbers, screen shake, info page, visuals =====
+THEMES = [  # damo, gilid ng daan, daan, gitna, halaman
+    ("#2f4a28", "#1f140a", "#7a5a32", "#5e4424", "#4f7a35"),  # itim na gubat
+    ("#b8c7d1", "#47525c", "#8d8478", "#726a60", "#7d93a3"),  # bakal na bundok
+    ("#3b2220", "#f97316", "#57322a", "#3f241f", "#7c2d12"),  # pugad ng dragon
+    ("#3d3560", "#1e1b3a", "#8b6f9e", "#6d5580", "#7c6fb0"),  # endless
+]
+INFO_MONSTERS = [("normal", "Goblin: bumibilis kapag sugatan. Panlaban: kahit sino."),
+                 ("fast", "Werewolf: sumusugod. Panlaban: Ice."),
+                 ("bat", "Bat: lumilipad, hindi abot ng Cannon at Knight."),
+                 ("tank", "Ogre: nagre-regen. Panlaban: Sniper."),
+                 ("armored", "Golem: makapal, immune sa lason. Panlaban: malakas na tira."),
+                 ("healer", "Shaman: nagpapagaling. Unahin gamit ang AoE."),
+                 ("boss", "Boss: tumatawag ng alaga at nang-i-stun.")]
+INFO_HEROES = ["Mura at mabilis. Arrow Rain.", "Malayo at malakas. Headshot.",
+               "Pampabagal. Freeze.", "Sabog sa grupo. Mega Bomb.",
+               "Lason na tumatagos sa balat. Toxic Cloud.", "Hero sa malapitan. Earth Slam.",
+               "Hero ng kidlat. Lightning."]
+
+
+class DeluxeGame(FullGame):
+    def __init__(self, root):
+        self.numbers, self.shake, self.tick = [], 0, 0
+        self.tab, self.confirm, self.theme = "monsters", False, THEMES[0]
+        super().__init__(root)
+        self.apply_settings()
+
+    def options(self):
+        return self.profile.setdefault("settings", dict(music=True, sfx=True, volume=3))
+
+    def apply_settings(self):
+        o = self.options()
+        self.sound.music, self.sound.sfx = o["music"], o["sfx"]
+        self.sound.volume = o["volume"] / 3
+        self.sound.refresh()
+
+    def change(self, key):
+        o = self.options()
+        o[key] = o[key] % 3 + 1 if key == "volume" else not o[key]
+        self.apply_settings()
+        self.save()
+
+    def reset(self):
+        if not self.confirm:
+            self.confirm = True
+            return
+        self.profile.update(gems=0, games=0, kills=0, bosses=0, best=0, chapter=0,
+                            owned=[], done=[], stars={}, endless=0, tutorial=False)
+        self.confirm, self.note = False, "Na-reset na ang progress."
+        self.save()
+
+    def go(self, state):
+        self.confirm = False
+        super().go(state)
+
+    def start(self, chapter):
+        self.theme, self.numbers, self.shake = THEMES[chapter], [], 0
+        super().start(chapter)
+
+    def track(self, action):
+        """Patakbuhin ang action, tapos ipakita ang nabawas na HP."""
+        before = [(e, e.hp) for e in self.enemies]
+        lives = self.lives
+        action()
+        for e, hp in before:
+            lost = hp - max(0, e.hp)
+            if lost >= 1 and len(self.numbers) < 40:
+                self.numbers.append([e.x + random.randint(-10, 10), e.y - 30, int(lost),
+                                     16, e.kind == "boss"])
+            if e.kind == "boss" and e.hp <= 0 < hp:
+                self.shake = 18
+        if self.lives < lives:
+            self.shake = 14
+
+    def update(self):
+        self.track(super().update)
+
+    def ability(self):
+        t = self.towers.get(self.inspect)
+        ready = t and not t.charge
+        self.track(super().ability)
+        if ready and t.charge and any(e.kind == "boss" for e in self.enemies):
+            self.shake = max(self.shake, 10)
+
+    def next_wave(self):
+        wave_before = self.wave
+        super().next_wave()
+        if self.wave != wave_before and "boss" in self.queue:
+            self.shake = 20
+
+    def animate(self):
+        super().animate()
+        for n in self.numbers:
+            n[1] -= 1.2
+            n[3] -= 1
+        self.numbers = [n for n in self.numbers if n[3] > 0]
+        self.shake = max(0, self.shake - 1)
+
+    def shadow(self, x, y, r):
+        self.canvas.create_oval(x - r, y - r / 3, x + r, y + r / 3, fill="black",
+                                outline="", stipple="gray50")
+
+    def draw_defender(self, t):
+        self.shadow(t.x + 3, t.y + 19, 22)
+        super().draw_defender(t)
+
+    def draw_monster(self, e):
+        self.shadow(e.x, e.y + e.stats["size"] + 3, e.stats["size"] + 3)
+        y = e.y
+        e.y += math.sin(e.age * 0.3) * 2 - (8 if e.kind == "bat" else 0)
+        super().draw_monster(e)
+        e.y = y
+
+    def draw_map(self):
+        super().draw_map()
+        t = self.tick
+        for i, (c, r) in enumerate(sorted(self.path)):  # bato sa daan
+            x, y = center(c, r)
+            self.oval(x + i * 7 % 21 - 10, y + i * 11 % 17 - 8, 2 + i % 2, self.theme[1], "")
+        for i, (c, r) in enumerate(self.decor[::3]):  # bulaklak
+            x, y = center(c, r)
+            color = ("#fde047", "#f9a8d4", "#e0f2fe")[i % 3]
+            for dx, dy in ((-9, -6), (6, -10), (10, 4)):
+                self.oval(x + dx, y + dy, 2.5, color, "")
+        x, y = center(*self.waypoints[0])  # portal ng kalaban
+        for i, color in enumerate(("#4c1d95", "#7c3aed", "#c4b5fd")):
+            r = 24 - i * 7 + math.sin(t * 0.2 + i) * 2
+            self.oval(x + 22, y, r, color, "")
+        x, y = center(*self.waypoints[-1])
+        x -= CELL
+        for dx in (-22, 22):  # tore ng kastilyo na may bubong
+            self.box(x + dx - 8, y - 20, x + dx + 8, y + 18, "#cbd5e1", "black")
+            self.poly(x + dx - 11, y - 20, x + dx, y - 36, x + dx + 11, y - 20, color="#b91c1c")
+            self.box(x + dx - 2, y - 10, x + dx + 2, y - 2, "#fde047")
+        flag = math.sin(t * 0.3) * 4
+        self.line(x, y - 22, x, y - 48, width=2)
+        self.poly(x, y - 48, x + 20, y - 44 + flag, x, y - 38, color="#fbbf24")
+        for i in range(12):  # alitaptap / niyebe / baga
+            fx = (i * 137 + t * (1 + i % 3)) % W
+            fy = (i * 89 + (t if self.theme is THEMES[1] else -t)) % H
+            self.oval(fx, fy, 1.5, "white" if self.theme is THEMES[1] else "#fde68a", "")
+
+    def draw(self):
+        self.tick += 1
+        super().draw()
+        if self.state in ("play", "over", "win") and not self.menu_open and self.tut is None:
+            for x, y, value, _, boss in self.numbers:
+                self.text(x, y, f"-{value}", 13 if boss else 8, "#fb923c" if boss else "white")
+        if self.shake and self.state == "play" and not (self.paused or self.menu_open):
+            self.canvas.move("all", random.randint(-4, 4), random.randint(-4, 4))
+
+    def draw_menu(self):
+        if self.state not in ("settings", "info"):
+            super().draw_menu()
+            for i in range(40):  # kumikislap na bituin
+                self.oval((i * 211) % W, (i * 53) % 140, 1 + (self.tick // 8 + i) % 3 / 2, "#e0f2fe", "")
+            if self.state == "menu":
+                self.button(280, 460, 395, 505, "⚙ Settings", lambda: self.go("settings"), size=11)
+                self.button(405, 460, 520, 505, "📖 Info", lambda: self.go("info"), size=11)
+            return
+        self.box(0, 0, W, H + BAR, "#1e1b3a")
+        self.text(W / 2, 50, "SETTINGS" if self.state == "settings" else "INFO", 30, "#fbbf24")
+        if self.state == "settings":
+            o = self.options()
+            rows = [(f"Music: {'ON' if o['music'] else 'OFF'}", lambda: self.change("music")),
+                    (f"Sound effects: {'ON' if o['sfx'] else 'OFF'}", lambda: self.change("sfx")),
+                    (f"Volume: {'▮' * o['volume']}{'▯' * (3 - o['volume'])}", lambda: self.change("volume")),
+                    ("Sigurado? Click ulit" if self.confirm else "Reset progress", self.reset)]
+            for i, (label, action) in enumerate(rows):
+                self.button(250, 130 + i * 75, 550, 185 + i * 75, label, action,
+                            "#7f1d1d" if i == 3 else "#8b5a2b")
+            self.text(W / 2, 460, "Volume at music: kailangan ng pygame-ce", 10, "#9ca3af")
+            self.text(W / 2, 490, self.note, 11, "#fca5a5")
+        else:
+            for i, (tab, label) in enumerate((("monsters", "Halimaw"), ("heroes", "Units at Heroes"))):
+                self.button(230 + i * 180, 90, 390 + i * 180, 125, label,
+                            lambda v=tab: setattr(self, "tab", v),
+                            "#166534" if self.tab == tab else "#4b5563", 11)
+            if self.tab == "monsters":
+                for i, (kind, info) in enumerate(INFO_MONSTERS):
+                    e = Enemy(kind, 1, [(1, 4 + i * 1.2)])
+                    super().draw_monster(e)
+                    self.box(30, e.y - 34, 90, e.y - e.stats["size"] - 5, "#1e1b3a")
+                    self.text(110, e.y, info, 11, anchor="w")
+            else:
+                for i, (key, stats) in enumerate(TOWERS.items()):
+                    unit = Tower(1, 0, key)
+                    unit.y, unit.level = 160 + i * 50, 0
+                    super().draw_defender(unit)
+                    self.text(110, unit.y, f"{stats['name']}: {INFO_HEROES[i]}", 11, anchor="w")
+        self.button(320, 515, 480, 555, "◀ Bumalik", lambda: self.go("menu"))
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    Game(root)
+    DeluxeGame(root)
     root.mainloop()
